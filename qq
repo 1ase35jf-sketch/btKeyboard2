@@ -1,0 +1,408 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/btkeyboard
+          cat > settings.gradle.kts <<'END_OF_FILE_XYZ'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "BtKeyboard"
+          include(":app")
+          END_OF_FILE_XYZ
+          cat > build.gradle.kts <<'END_OF_FILE_XYZ'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          END_OF_FILE_XYZ
+          cat > gradle.properties <<'END_OF_FILE_XYZ'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          END_OF_FILE_XYZ
+          cat > app/build.gradle.kts <<'END_OF_FILE_XYZ'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.btkeyboard"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.btkeyboard"
+                  minSdk = 28
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          END_OF_FILE_XYZ
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE_XYZ'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+              <uses-feature android:name="android.hardware.bluetooth" android:required="true" />
+
+              <application
+                  android:label="BT Клавиатура"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="landscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END_OF_FILE_XYZ
+          cat > app/src/main/java/com/example/btkeyboard/MainActivity.kt <<'END_OF_FILE_XYZ'
+          package com.example.btkeyboard
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.bluetooth.*
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class Ev(
+              val delay: Long, val mods: Int, val key: Int,
+              val kind: Int = 0, val mb: Int = 0, val dx: Int = 0, val dy: Int = 0, val wh: Int = 0
+          )
+
+          private class K(val label: String, val ru: String? = null, val code: Int = 0, val w: Float = 1f, val mod: Int = 0)
+
+          private const val CTRL = 0x01
+          private const val SHIFT = 0x02
+          private const val ALT = 0x04
+          private const val WIN = 0x08
+
+          private val KBD_DESC = byteArrayOf(
+              0x05, 0x01, 0x09, 0x06, 0xA1.toByte(), 0x01, 0x85.toByte(), 0x01,
+              0x05, 0x07, 0x19, 0xE0.toByte(), 0x29, 0xE7.toByte(), 0x15, 0x00, 0x25, 0x01,
+              0x75, 0x01, 0x95.toByte(), 0x08, 0x81.toByte(), 0x02,
+              0x95.toByte(), 0x01, 0x75, 0x08, 0x81.toByte(), 0x01,
+              0x95.toByte(), 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65,
+              0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81.toByte(), 0x00,
+              0xC0.toByte()
+          )
+
+          private val MOUSE_DESC = byteArrayOf(
+              0x05, 0x01, 0x09, 0x02, 0xA1.toByte(), 0x01, 0x85.toByte(), 0x02,
+              0x09, 0x01, 0xA1.toByte(), 0x00,
+              0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+              0x95.toByte(), 0x03, 0x75, 0x01, 0x81.toByte(), 0x02,
+              0x95.toByte(), 0x01, 0x75, 0x05, 0x81.toByte(), 0x03,
+              0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
+              0x15, 0x81.toByte(), 0x25, 0x7F, 0x75, 0x08, 0x95.toByte(), 0x03, 0x81.toByte(), 0x06,
+              0xC0.toByte(), 0xC0.toByte()
+          )
+
+          private val DESCRIPTOR = KBD_DESC + MOUSE_DESC
+
+          private fun letters(s: String, ru: String, first: Int) = s.mapIndexed { i, c -> K(c.toString(), ru[i].toString(), first + i) }
+
+          @SuppressLint("MissingPermission")
+          class MainActivity : Activity() {
+              private var hid: BluetoothHidDevice? = null
+              private var host: BluetoothDevice? = null
+              private var registered = false
+              private var mods = 0
+              private lateinit var status: TextView
+              private lateinit var btnRec: Button
+              private lateinit var btnPlay: Button
+              private lateinit var btnLoop: Button
+              private val events = mutableListOf<Ev>()
+              private val handler = Handler(Looper.getMainLooper())
+              private var recording = false
+              private var playing = false
+              private var loop = false
+              private var lastT = 0L
+              private var mbtn = 0
+              private var mouseMode = false
+              private lateinit var btnMouse: Button
+              private lateinit var kbd: LinearLayout
+              private lateinit var mousePanel: LinearLayout
+              private val tapHandler = Handler(Looper.getMainLooper())
+              private val modButtons = mutableMapOf<Button, Int>()
+              private val adapter: BluetoothAdapter? by lazy {
+                  (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+              }
+
+              private val cb = object : BluetoothHidDevice.Callback() {
+                  override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
+                      this@MainActivity.registered = registered
+                      runOnUiThread { updateStatus() }
+                  }
+                  override fun onConnectionStateChanged(device: BluetoothDevice, state: Int) {
+                      if (state == BluetoothProfile.STATE_CONNECTED) host = device
+                      else if (state == BluetoothProfile.STATE_DISCONNECTED && device == host) host = null
+                      runOnUiThread { updateStatus() }
+                  }
+              }
+
+              private val proxyListener = object : BluetoothProfile.ServiceListener {
+                  override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                      if (profile != BluetoothProfile.HID_DEVICE) return
+                      val h = proxy as BluetoothHidDevice
+                      hid = h
+                      val sdp = BluetoothHidDeviceAppSdpSettings(
+                          "Phone Keyboard", "Bluetooth keyboard", "Phone",
+                          BluetoothHidDevice.SUBCLASS1_COMBO, DESCRIPTOR
+                      )
+                      h.registerApp(sdp, null, null, mainExecutor, cb)
+                  }
+                  override fun onServiceDisconnected(profile: Int) {
+                      hid = null; registered = false
+                      runOnUiThread { updateStatus() }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  buildUi()
+                  load()
+                  if (needPermissions()) {
+                      requestPermissions(
+                          arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE), 1
+                      )
+                  } else startBt()
+              }
+
+              private fun needPermissions() = Build.VERSION.SDK_INT >= 31 &&
+                  (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED ||
+                   checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE) != PackageManager.PERMISSION_GRANTED)
+
+              override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, r: IntArray) {
+                  if (r.isNotEmpty() && r.all { it == PackageManager.PERMISSION_GRANTED }) startBt()
+                  else status.text = "Нужно разрешение Bluetooth"
+              }
+
+              private fun startBt() {
+                  val a = adapter
+                  if (a == null || !a.isEnabled) { status.text = "Включите Bluetooth и перезапустите приложение"; return }
+                  a.getProfileProxy(this, proxyListener, BluetoothProfile.HID_DEVICE)
+              }
+
+              private fun updateStatus() {
+                  status.text = when {
+                      host != null -> "Подключено: ${host?.name}"
+                      registered -> "Готово. Подключите ноутбук"
+                      else -> "Запуск..."
+                  }
+              }
+
+              // ---------- отправка ----------
+              private fun sendRaw(m: Int, key: Int): Boolean {
+                  val d = host ?: return false
+                  hid?.sendReport(d, 1, byteArrayOf(m.toByte(), 0, key.toByte(), 0, 0, 0, 0, 0))
+                  return true
+              }
+
+              private fun report(key: Int) {
+                  if (recording) {
+                      val now = SystemClock.uptimeMillis()
+                      events.add(Ev(if (events.isEmpty()) 0L else now - lastT, mods, key))
+                      lastT = now
+                  }
+                  sendRaw(mods, key)
+              }
+
+              // ---------- макросы ----------
+              private fun toggleRecord() {
+                  if (recording) {
+                      recording = false
+                      btnRec.text = "● Запись"
+                      style(btnRec, false)
+                      save()
+                      Toast.makeText(this, "Записано действий: ${events.size}", Toast.LENGTH_SHORT).show()
+                  } else {
+                      if (playing) stopPlay()
+                      events.clear()
+                      recording = true
+                      btnRec.text = "■ Идёт запись"
+                      btnRec.background = GradientDrawable().apply {
+                          cornerRadius = dp(6).toFloat(); setColor(Color.parseColor("#D32F2F"))
+                      }
+                  }
+              }
+
+              private fun togglePlay() {
+                  if (playing) { stopPlay(); return }
+                  if (events.isEmpty()) {
+                      Toast.makeText(this, "Сначала запишите нажатия", Toast.LENGTH_SHORT).show(); return
+                  }
+                  if (host == null) {
+                      Toast.makeText(this, "Ноутбук не подключён", Toast.LENGTH_SHORT).show(); return
+                  }
+                  if (recording) toggleRecord()
+                  playing = true
+                  btnPlay.text = "■ Стоп"
+                  style(btnPlay, true)
+                  step(0)
+              }
+
+              private fun step(i: Int) {
+                  if (!playing) return
+                  if (i >= events.size) {
+                      if (loop) {
+                          sendRaw(0, 0)
+                          handler.postDelayed({ step(0) }, 300)
+                      } else stopPlay()
+                      return
+                  }
+                  val e = events[i]
+                  handler.postDelayed({
+                      if (!playing) return@postDelayed
+                      val ok = if (e.kind == 1) sendMouseRaw(e.mb, e.dx, e.dy, e.wh) else sendRaw(e.mods, e.key)
+                      if (!ok) { stopPlay(); return@postDelayed }
+                      step(i + 1)
+                  }, e.delay)
+              }
+
+              private fun stopPlay() {
+                  playing = false
+                  handler.removeCallbacksAndMessages(null)
+                  sendRaw(0, 0)
+                  mbtn = 0
+                  sendMouseRaw(0, 0, 0, 0)
+                  btnPlay.text = "▶ Играть"
+                  style(btnPlay, false)
+              }
+
+              private fun save() {
+                  getSharedPreferences("macro", 0).edit()
+                      .putString("m", events.joinToString(";") { "${it.delay},${it.mods},${it.key},${it.kind},${it.mb},${it.dx},${it.dy},${it.wh}" }).apply()
+              }
+
+              private fun load() {
+                  val s = getSharedPreferences("macro", 0).getString("m", "") ?: ""
+                  events.clear()
+                  if (s.isNotEmpty()) s.split(";").forEach {
+                      val q = it.split(",")
+                      events.add(Ev(q[0].toLong(), q[1].toInt(), q[2].toInt(), q.getOrNull(3)?.toInt() ?: 0,
+                          q.getOrNull(4)?.toInt() ?: 0, q.getOrNull(5)?.toInt() ?: 0, q.getOrNull(6)?.toInt() ?: 0, q.getOrNull(7)?.toInt() ?: 0))
+                  }
+              }
+
+              private fun clearStickyMods() {
+                  if (mods == 0) return
+                  mods = 0
+                  report(0)
+                  modButtons.forEach { (b, _) -> style(b, false) }
+              }
+
+              // ---------- интерфейс ----------
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun style(b: Button, active: Boolean) {
+                  b.background = GradientDrawable().apply {
+                      cornerRadius = dp(6).toFloat()
+                      setColor(if (active) Color.parseColor("#3D7BFF") else Color.parseColor("#3A3A3C"))
+                  }
+              }
+
+              private fun mkButton(text: String): Button = Button(this).apply {
+                  this.text = text
+                  isAllCaps = false
+                  textSize = 12f
+                  setTextColor(Color.WHITE)
+                  setPadding(0, 0, 0, 0)
+                  minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+                  style(this, false)
+              }
+
+              private fun lp(w: Float) = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, w)
+                  .apply { setMargins(dp(2), dp(2), dp(2), dp(2)) }
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#1C1C1E"))
+                      setPadding(dp(4), dp(4), dp(4), dp(4))
+                  }
+
+                  // верхняя панель
+                  val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  status = TextView(this).apply { text = "Запуск..."; setTextColor(Color.WHITE); textSize = 12f; maxLines = 2 }
+                  top.addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
+                  fun addTop(b: Button, w: Int) =
+                      top.addView(b, LinearLayout.LayoutParams(dp(w), dp(36)).apply { setMargins(dp(2), 0, dp(2), 0) })
+                  btnRec = mkButton("● Запись").apply { setOnClickListener { toggleRecord() } }
+                  btnPlay = mkButton("▶ Играть").apply { setOnClickListener { togglePlay() } }
+                  btnLoop = mkButton("↻ Цикл").apply {
+                      setOnClickListener { loop = !loop; style(this, loop) }
+                  }
+                  btnMouse = mkButton("Мышь").apply { setOnClickListener { toggleMouseMode() } }
+                  addTop(btnRec, 96); addTop(btnPlay, 86); addTop(btnLoop, 62); addTop(btnMouse, 84)
+                  addTop(mkButton("Видимость").apply { setOnClickListener { makeDiscoverable() } }, 76)
+                  addTop(mkButton("Ноутбук").apply { setOnClickListener { pickDevice() } }, 70)
+                  root.addView(top, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)))
+
+                  val rows = listOf(
+                      listOf(K("Esc", null, 0x29)) + (1..12).map { K("F$it", null, 0x3A + it - 1) } + listOf(K("Del", null, 0x4C)),
+                      listOf(K("`", "ё", 0x35)) + "1234567890".mapIndexed { i, c ->
+                          K(c.toString(), null, if (c == '0') 0x27 else 0x1E + i) } +
+                          listOf(K("-", null, 0x2D), K("=", null, 0x2E), K("⌫", null, 0x2A, 1.8f)),
+                      listOf(K("Tab", null, 0x2B, 1.5f)) + letters("qwertyuiop", "йцукенгшщз", 0) .map { k -> k } .let { l ->
+                          val codes = intArrayOf(0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, 0x12, 0x13)
+                          l.mapIndexed { i, k -> K(k.label, k.ru, codes[i]) }
+                      } + listOf(K("[", "х", 0x2F), K("]", "ъ", 0x30), K("\\", null, 0x31, 1.3f)),
+                      listOf(K("Caps", null, 0x39, 1.8f)) + "asdfghjkl".let { s ->
+                          val ru = "фывапролд"; val codes = intArrayOf(0x04, 0x16, 0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F)
+                          s.mapIndexed { i, c -> K(c.toString(), ru[i].toString(), codes[i]) }
+                      } + listOf(K(";", "ж", 0x33), K("'", "э", 0x34), K("Enter", null, 0x28, 2f)),
+                      listOf(K("Shift", null, 0, 2.3f, SHIFT)) + "zxcvbnm".let { s ->
+                          val ru = "ячсмить"; val codes = intArrayOf(0x1D, 0x1B, 0x06, 0x19, 0x05, 0x11, 0x10)
+                          s.mapIndexed { i, c -> K(c.toString(), ru[i].toString(), codes[i]) }
+                      } + listOf(K(",", "б", 0x36), K(".", "ю", 0x37), K("/", null, 0x38), K("Shift", null, 0, 2.3f, SHIFT)),
+                      listOf(
+                          K("Ctrl", null, 0, 1.4f, CTRL), K("Win", null, 0, 1.2f, WIN), K("Alt", null, 0, 1.2f, ALT),
+                          K("Пробел", null, 0x2C, 6f),
+                          K("Alt", null, 0, 1.2f, ALT), K("←", null, 0x50), K("↓", null, 0x51), K("↑", null, 0x52), K("→", null, 0x4F)
+                      )
+                  )
+
+                  kbd = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  for (row in rows) {
+                      val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+           
